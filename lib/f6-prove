@@ -1,0 +1,144 @@
+#!/bin/sh
+# f6-prove TABLEFILE [narrow|all]: prove, on this kernel, that the guard
+# does what it must, before it is trusted on the host.  Two throwaway
+# network namespaces joined by one virtual cable; the table is loaded in
+# the receiving one only; real packets are sent; then the guard's counter
+# and the listener say what happened.  The host's own rules are not touched
+# (rules belong to a namespace).
+#
+# Part A, receiver without connection tracking, five shapes:
+#     plain, ordinary fragments         must arrive
+#     Fragment header behind 8, 256 and 520 bytes of other headers
+#                                       must be dropped and counted
+# Part B, receiver WITH connection tracking (so the kernel's reassembly
+# hook is in use, as on an exposed host), three shapes:
+#     plain, ordinary fragments         must arrive
+#     Fragment header behind 8 bytes    must be dropped and counted
+#   This is the part that proves the guard runs BEFORE reassembly: placed
+#   after it, the guard would see a whole packet with no Fragment header.
+#
+# The long shapes are sent only in part A.  There the faulty code is not in
+# the path at all, so even a guard that failed could not let them reach it.
+#
+# Exit 0 proved, 1 not proved, 66 the proof cannot run here (said why).
+#
+# Copyright 2026 INPUTLOOP: Corwin Brust <corwin@bru.st>, Bryant Frankford
+# and Contributors.
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+set -u
+here=$(cd "$(dirname "$0")" && pwd)
+. "$here/f6-common.sh"
+TABLE=${1:?usage: f6-prove TABLEFILE [narrow|all]}
+MODE=${2:-narrow}
+PK=$here/f6-packets.py
+PORT=47617
+
+cannot() { echo "NOT-CHECKED prove: $*"; exit 66; }
+[ "$($ID -u)" = 0 ] || cannot "it needs root"
+f6_have "$PYTHON3" || cannot "python3 is not installed"
+f6_have "$NFT" || cannot "the nft program is not installed"
+f6_have "$IP" || cannot "the ip program is not installed"
+[ -e /proc/sys/net/ipv6 ] || cannot "this kernel runs without IPv6"
+
+n=$$
+S=f6t-s-$n R=f6t-r-$n VS=f6s$n VR=f6r$n
+W=$(mktemp -d "${TMPDIR:-/tmp}/f6-prove.XXXXXX") || exit 70
+cleanup() {
+    $IP netns del "$S" 2>/dev/null
+    $IP netns del "$R" 2>/dev/null
+    rm -rf "$W"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+$IP netns add "$S" 2>"$W/err" || cannot "a network namespace cannot be made here ($(head -1 "$W/err"))"
+$IP netns add "$R" || cannot "a second network namespace cannot be made"
+$IP link add "$VS" netns "$S" type veth peer name "$VR" netns "$R" 2>"$W/err" \
+    || cannot "a virtual cable cannot be made ($(head -1 "$W/err"))"
+for x in "$S $VS fd00:f6::1" "$R $VR fd00:f6::2"; do
+    # shellcheck disable=SC2086
+    set -- $x
+    $IP -n "$1" link set lo up
+    $IP -n "$1" link set "$2" up
+    $IP -n "$1" addr add "$3/64" dev "$2" nodad 2>"$W/err" || cannot "an address cannot be set in a namespace ($(head -1 "$W/err"))"
+done
+mac() { $IP -n "$1" -o link show "$2" | sed -n 's/.*link\/ether \([0-9a-f:]*\).*/\1/p'; }
+SM=$(mac "$S" "$VS"); RM=$(mac "$R" "$VR")
+[ -n "$SM" ] && [ -n "$RM" ] || cannot "the virtual cable's addresses cannot be read"
+# wait until the link carries packets
+i=0
+while [ $i -lt 30 ]; do
+    $IP netns exec "$S" $PING -6 -n -q -c 1 -W 1 fd00:f6::2 >/dev/null 2>&1 && break
+    i=$((i + 1)); sleep 0.1
+done
+[ $i -lt 30 ] || cannot "the two namespaces cannot reach each other"
+
+dropped() { $IP netns exec "$R" $NFT list table ip6 "$F6_TABLE" 2>/dev/null | sed -n 's/.*counter packets \([0-9][0-9]*\).*/\1/p' | head -1; }
+
+# round NAME WANT-GOT WANT-DROPPED SHAPE...
+bad=0
+round() {
+    _name=$1 _want=$2 _wdrop=$3; shift 3
+    $IP netns exec "$R" $NFT -f "$TABLE" 2>"$W/err" || { echo "FAIL $_name: nft would not load the table: $(head -1 "$W/err")"; bad=1; return; }
+    : > "$W/out"
+    $IP netns exec "$R" "$PYTHON3" "$PK" listen "$PORT" "$W/out" 3 &
+    _lp=$!
+    i=0; while [ $i -lt 30 ] && ! grep -q listening "$W/out" 2>/dev/null; do i=$((i + 1)); sleep 0.1; done
+    $IP netns exec "$S" "$PYTHON3" "$PK" send "$VS" "$SM" "$RM" fd00:f6::1 fd00:f6::2 "$PORT" "$@" 2>"$W/err" \
+        || { echo "FAIL $_name: the test packets could not be sent: $(tail -1 "$W/err")"; bad=1; }
+    wait $_lp
+    _got=$(sed -n 's/^got \([a-z0-9]*\) .*/\1/p' "$W/out" | sort | tr '\n' ' ' | sed 's/ $//')
+    _drop=$(dropped); _drop=${_drop:-none}
+    if [ "$_got" = "$_want" ] && [ "$_drop" = "$_wdrop" ]; then
+        echo "PASS $_name: arrived [$_got]; the guard dropped $_drop fragment(s), as it must"
+    else
+        echo "FAIL $_name: arrived [$_got], wanted [$_want]; the guard dropped $_drop fragment(s), wanted $_wdrop"
+        bad=1
+    fi
+}
+
+echo "f6-prove $F6_VERSION on $($UNAME -r) ($MODE)"
+if [ "$MODE" = all ]; then
+    round "A no tracking" "plain" 8 plain frag pre8 pre256 pre520
+else
+    round "A no tracking" "frag plain" 6 plain frag pre8 pre256 pre520
+fi
+
+# Part B: switch connection tracking on in the receiver, which switches the
+# kernel's reassembly hook on.
+if $IP netns exec "$R" $NFT -f - 2>"$W/err" <<EOF
+table ip6 f6t_track {
+	chain c {
+		type filter hook prerouting priority -200; policy accept;
+		ct state new counter
+	}
+}
+EOF
+then
+    if _h=$($IP netns exec "$R" $NFT list hooks ip6 2>/dev/null); then
+        if printf '%s\n' "$_h" | grep -q ipv6_defrag; then
+            echo "PASS B setup: the kernel's reassembly hook is in use in the receiver"
+        else
+            echo "FAIL B setup: connection tracking is on but the kernel lists no reassembly hook"; bad=1
+        fi
+    else
+        echo "NOT-CHECKED B setup: this nft cannot list hooks; connection tracking was switched on, which is what brings reassembly in"
+    fi
+    if [ "$MODE" = all ]; then
+        round "B with tracking" "plain" 4 plain frag pre8
+    else
+        round "B with tracking" "frag plain" 2 plain frag pre8
+    fi
+else
+    echo "FAIL B setup: connection tracking could not be switched on in the receiver: $(head -1 "$W/err")"; bad=1
+fi
+
+if [ $bad = 0 ]; then
+    echo "PROVED: on this kernel the guard drops the dangerous shape ahead of reassembly and lets ordinary traffic and ordinary fragments through"
+    exit 0
+fi
+echo "NOT PROVED"
+exit 1
+
+# Mentat (for Corwin, claude-mythos-5-2)

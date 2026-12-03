@@ -1,0 +1,155 @@
+#!/bin/sh
+# f6-check: is this host exposed to CVE-2026-139281, and is the guard in
+# place?  Read-only.  One line per check:
+#     PASS|WARN|FAIL|NOT-CHECKED  name  sentence
+# then one VERDICT line.  Exit 0 when fixed, not exposed or guarded; 1 when
+# exposed to the internet or a private network; 3 when exposed to link
+# neighbours only.
+#
+# The flaw: the kernel's IPv6 reassembly for connection tracking keeps an
+# offset in one byte.  A fragment with more than about 216 bytes of
+# extension headers in front of its Fragment header makes the kernel patch
+# the wrong byte, and the firewall then tracks one port while the packet is
+# delivered to another.  It needs IPv6 on, and the reassembly hook in use.
+#
+# f6-check writes no file and changes no rule.  Asking nft may make the
+# kernel load its nf_tables modules.  It never prints an address.
+#
+# Copyright 2026 INPUTLOOP: Corwin Brust <corwin@bru.st>, Bryant Frankford
+# and Contributors.
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+set -u
+here=$(cd "$(dirname "$0")" && pwd)
+. "$here/../lib/f6-common.sh"
+
+case ${1:-} in
+    --version) echo "f6-check (frag6-healer) $F6_VERSION"; exit 0 ;;
+    --help|-h)
+        sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'
+        echo "Usage: f6-check [--version|--help]"
+        exit 0 ;;
+    '') ;;
+    *) echo "f6-check: unknown argument: $1 (try --help)" >&2; exit 64 ;;
+esac
+
+F6_LEVELS=$(mktemp "${TMPDIR:-/tmp}/f6-levels.XXXXXX") || exit 70
+trap 'rm -f "$F6_LEVELS"' EXIT HUP INT TERM
+TAB=$(printf '\t')
+
+echo "f6-check $F6_VERSION: $F6_CVE on $($UNAME -n 2>/dev/null)"
+[ "$($ID -u)" = 0 ] || f6_line NOT-CHECKED root "not run as root: the kernel's rules cannot be read, so the hook and the guard below are what an ordinary user can see"
+
+# 1. the kernel
+kf=$(f6_kernel_fix); kstate=${kf%%"$TAB"*}; ksay=${kf#*"$TAB"}
+case $kstate in
+    fixed)     f6_line PASS kernel "$ksay" ;;
+    not-fixed) f6_line WARN kernel "$ksay" ;;
+    *)         f6_line NOT-CHECKED kernel "$ksay" ;;
+esac
+
+# 2. IPv6
+vs=$(f6_v6_state); vstate=${vs%%"$TAB"*}; vsay=${vs#*"$TAB"}
+f6_line PASS ipv6 "$vsay"
+
+# 3. where fragments can come from
+reach=link
+if [ "$vstate" = on ]; then
+    rs=$(f6_reach); reach=${rs%%"$TAB"*}
+    f6_line PASS reach "${rs#*"$TAB"}"
+fi
+
+# 4. the reassembly hook
+hstate=inactive
+if [ "$vstate" = on ]; then
+    hs=$(f6_hook); hstate=${hs%%"$TAB"*}; rest=${hs#*"$TAB"}
+    hhow=${rest%%"$TAB"*}; hsay=${rest#*"$TAB"}
+    if [ "$hhow" = read ]; then
+        f6_line PASS hook "$hsay"
+    else
+        f6_line NOT-CHECKED hook "$hsay"
+    fi
+fi
+
+# 5. the guard
+gs=$(f6_guard); gstate=${gs%%"$TAB"*}; rest=${gs#*"$TAB"}
+gmode=${rest%%"$TAB"*}; rest=${rest#*"$TAB"}
+gdrop=${rest%%"$TAB"*}; gsay=${rest#*"$TAB"}
+needed=no
+[ "$kstate" != fixed ] && [ "$vstate" = on ] && [ "$hstate" = active ] && needed=yes
+case $gstate in
+    ok)
+        f6_line PASS guard "$gsay"
+        # is it ahead of reassembly in the kernel's own list?
+        if ht=$(f6_hooks_text); then
+            order=$(printf '%s\n' "$ht" | awk -v t="$F6_TABLE" '
+                /hook prerouting/{p=1;next} /hook [a-z]/{p=0}
+                p&&index($0,t){g=NR} p&&/ipv6_defrag/{d=NR}
+                END{ if(!g) print "missing"; else if(!d||g<d) print "ahead"; else print "behind" }')
+            case $order in
+                ahead)  f6_line PASS order "in the kernel's hook list the guard comes before reassembly" ;;
+                behind) f6_line FAIL order "in the kernel's hook list the guard comes after reassembly"; gstate=wrong ;;
+                *)      f6_line FAIL order "the kernel's hook list does not show the guard on prerouting"; gstate=wrong ;;
+            esac
+        else
+            f6_line NOT-CHECKED order "the kernel's hook list cannot be read here; the priority in the table is what was checked"
+        fi
+        if [ "$gdrop" -gt 0 ]; then
+            f6_line WARN dropped "the guard has dropped $gdrop fragment(s) since it was loaded: ordinary traffic does not have this shape, so someone sent it"
+        else
+            f6_line PASS dropped "the guard has dropped nothing since it was loaded"
+        fi
+        # will it come back after a restart?
+        en=$($SYSTEMCTL is-enabled "$F6_UNIT" 2>/dev/null)
+        if [ "$en" = enabled ] && [ -s "$F6_FILE" ]; then
+            f6_line PASS persist "the guard is loaded again at every boot ($F6_UNIT, ${F6_FILE#"$F6_ROOT"})"
+        else
+            f6_line WARN persist "the guard is loaded now but would not come back after a restart (unit: ${en:-absent})"
+        fi ;;
+    wrong)
+        f6_line FAIL guard "$gsay" ;;
+    *)
+        if [ "$needed" = yes ]; then
+            f6_line WARN guard "$gsay"
+        else
+            f6_line PASS guard "$gsay; it is not needed here"
+        fi
+        en=$($SYSTEMCTL is-enabled "$F6_UNIT" 2>/dev/null)
+        [ "$en" = enabled ] && f6_line FAIL persist "$F6_UNIT is enabled but the guard table is not loaded: something flushed it" && gstate=wrong ;;
+esac
+
+# 6. paths the guard does not stand in front of
+if [ "$kstate" != fixed ] && [ "$vstate" = on ]; then
+    f6_mod openvswitch && f6_line WARN openvswitch "Open vSwitch is loaded: its own connection tracking reassembles fragments without passing the guard"
+    f6_mod act_ct && f6_line WARN act_ct "the tc connection-tracking action (act_ct) is loaded: it reassembles fragments without passing the guard"
+    if f6_have "$NFT"; then
+        bc=$($NFT list ruleset 2>/dev/null | awk '$1=="table"{t=($2=="bridge")} t&&/(^|[ \t])ct /{n++} END{print n+0}')
+        [ "$bc" -gt 0 ] && f6_line WARN bridge-ct "$bc bridge-family rule(s) track connections: that path reassembles fragments without passing the guard"
+    fi
+    nsn=$( { ls "$F6_ROOT/var/lib/lxc" 2>/dev/null; ls "$F6_ROOT/run/netns" 2>/dev/null; ls "$F6_ROOT/run/docker/netns" 2>/dev/null; } | grep -c .)
+    [ "$nsn" -gt 0 ] && f6_line WARN namespaces "$nsn container or network namespace(s): each has its own rules and its own reassembly, which this reading and the guard do not reach"
+fi
+
+# the verdict
+if [ "$kstate" = fixed ]; then
+    verdict=fixed; code=0
+    say="the kernel has the fix"
+    [ "$gstate" = ok ] && say="$say; the guard can be retired (f6-heal --revert)"
+elif [ "$vstate" = off ]; then
+    verdict=not-exposed; code=0; say="IPv6 is off"
+elif [ "$hstate" = inactive ]; then
+    verdict=not-exposed; code=0; say="nothing here reassembles IPv6 fragments for a firewall"
+elif [ "$gstate" = ok ]; then
+    verdict=guarded; code=0; say="the kernel is not fixed, and the guard stands in front of the fault"
+elif [ "$reach" = link ]; then
+    verdict=exposed-on-link; code=3; say="a neighbour on the same link could get fragments past this host's IPv6 firewall"
+else
+    verdict=exposed; code=1; say="crafted IPv6 fragments could get past this host's IPv6 firewall"
+    [ "$reach" = private ] && say="$say, from its private networks"
+fi
+[ "$code" = 1 ] && f6_line FAIL exposure "$say"
+[ "$code" = 3 ] && f6_line WARN exposure "$say"
+echo "VERDICT $verdict: $say"
+exit $code
+
+# Mentat (for Corwin, claude-mythos-5-2)

@@ -1,0 +1,37 @@
+2026-12-03  Corwin Brust  <corwin@bru.st>
+
+	Version 0.1.0.  A guard for CVE-2026-139281 (netfilter IPv6
+	fragment reassembly keeps an offset in one byte), asked for on
+	2026-12-03: read the hosts, mitigate where a mitigation is to be
+	had, test it.
+	Written by Mentat (for Corwin, claude-mythos-5-2).
+
+	* bin/f6-check: New file.  Read-only: the kernel (changelog,
+	Debian's upstream number, a plain kernel.org number; a vendor's
+	own number is never trusted), IPv6 on or off, where fragments can
+	come from, whether the reassembly hook is in use (read from the
+	kernel's hook list, else inferred and marked NOT-CHECKED), the
+	guard, its place in the hook list, what it has dropped, whether it
+	comes back at boot, and the paths it does not cover.  One VERDICT
+	line.  Exit 0, 1 or 3.
+	* bin/f6-heal: New file.  Dry run by default; --apply proves the
+	rule on this kernel, loads one nftables table ahead of reassembly,
+	checks it, compares readings taken before and after, installs a
+	boot unit, and reverts with a diagnosis on any failure; --revert;
+	--status; --prove; --all-fragments; --force; --no-prove;
+	--install-nft.
+	* lib/f6-common.sh: New file.  The readings both tools share, the
+	table and unit texts, the first fixed release of each branch.
+	* lib/f6-prove, lib/f6-packets.py: New files.  The proof: two
+	throwaway network namespaces, real packets (plain, ordinary
+	fragments, and fragments with 8, 256 and 520 bytes of headers in
+	front of the Fragment header), once without and once with
+	connection tracking in the receiver.
+	* t/run.sh, t/stubs/_sim.sh: New files.  149 cases against stub
+	commands and a made-up host; 21 planted faults.
+	* t/live.sh: New file.  The proof on a real kernel, with five
+	planted faults of its own.
+	* t/crosscheck.pl: New file.  A second reader in Perl: its own copy
+	of the fixed-release table, and what the table file and the unit
+	must mean.
+	* README.org, RECIPE.org, COPYING: New files.

@@ -1,0 +1,297 @@
+#!/bin/sh
+# f6-heal: put a guard in front of CVE-2026-139281 in one step, and take
+# it away again.  The guard is one small nftables table that drops, before
+# the kernel reassembles them, IPv6 fragments whose Fragment header is not
+# the first extension header: the only packets that can reach the fault.
+#
+#   f6-heal                  dry run: what it would write and do; changes nothing
+#   f6-heal --apply          the single step (see RECIPE.org)
+#   f6-heal --revert         take the guard and its boot unit away
+#   f6-heal --status         where things stand (runs f6-check)
+#   f6-heal --prove          only the proof: real packets against the guard
+#                            in two throwaway network namespaces
+#
+# Options for --apply:
+#   --all-fragments   drop every IPv6 fragment, not only the dangerous shape
+#   --force           apply even where f6-check finds no exposure
+#   --no-prove        skip the proof (it is skipped anyway, and said so,
+#                     where python3 or network namespaces are missing)
+#   --install-nft     where the nft program is missing, install the
+#                     nftables package first (apt-get)
+#
+# --apply reads the host, proves the rule on this kernel, loads the table,
+# checks that it sits ahead of reassembly and that no other rule changed,
+# reads the host again, and takes the guard away with a diagnosis if a
+# reading that was fine is not fine now.  Exit 0 done or nothing to do,
+# 1 failed (and reverted), 64 usage, 66 something needed is missing, 77 not root.
+#
+# Copyright 2026 INPUTLOOP: Corwin Brust <corwin@bru.st>, Bryant Frankford
+# and Contributors.
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+set -u
+here=$(cd "$(dirname "$0")" && pwd)
+. "$here/../lib/f6-common.sh"
+CHECK=${F6_CHECK:-$here/f6-check}
+PROVE=${F6_PROVE:-$here/../lib/f6-prove}
+
+act=dry mode=narrow force=no prove=yes instnft=no
+for a in "$@"; do
+    case $a in
+        --apply) act=apply ;;
+        --revert) act=revert ;;
+        --status) act=status ;;
+        --prove) act=prove ;;
+        --all-fragments) mode=all ;;
+        --force) force=yes ;;
+        --no-prove) prove=no ;;
+        --install-nft) instnft=yes ;;
+        --version) echo "f6-heal (frag6-healer) $F6_VERSION"; exit 0 ;;
+        --help|-h) sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *) echo "f6-heal: unknown argument: $a (try --help)" >&2; exit 64 ;;
+    esac
+done
+
+stamp() { $DATE -u +%Y%m%dT%H%M%SZ; }
+need_root() {
+    [ "$($ID -u)" = 0 ] && return 0
+    echo "f6-heal: this step changes the firewall and needs root (try: sudo sh $0 $*)" >&2
+    exit 77
+}
+sum_of() { $SHA256SUM < "$1" | cut -d' ' -f1; }
+
+# tables: the names of every table the kernel holds except the guard's own.
+# Loading the guard must not make any of them go away.
+tables() {
+    $NFT list tables 2>/dev/null | awk -v t="$F6_TABLE" '!($2=="ip6"&&$3==t){print $2 "/" $3}' | sort | tr '\n' ',' 
+}
+
+# readings FILE: what must still be so afterwards.  One "name value" a line.
+readings() {
+    {
+        echo "tables $(tables)"
+        gw=$($IP -6 route show default 2>/dev/null | awk '{v="";d="";for(i=1;i<NF;i++){if($i=="via")v=$(i+1);if($i=="dev")d=$(i+1)}} v!=""{print (v ~ /^fe80/ ? v "%" d : v); exit}')
+        if [ -n "$gw" ]; then
+            if $PING -6 -n -q -c 2 -W 2 "$gw" >/dev/null 2>&1; then echo "ping6-gateway ok"; else echo "ping6-gateway no"; fi
+            # 1800 bytes cannot fit one packet: the echo comes back as ordinary fragments.
+            if $PING -6 -n -q -c 2 -W 2 -s 1800 "$gw" >/dev/null 2>&1; then echo "ping6-gateway-fragmented ok"; else echo "ping6-gateway-fragmented no"; fi
+        else
+            echo "ping6-gateway none"
+            echo "ping6-gateway-fragmented none"
+        fi
+    } > "$1"
+}
+
+# worse BEFORE AFTER: print each reading that was fine and is not fine now.
+worse() {
+    awk 'NR==FNR{b[$1]=$2;next}
+         $1=="tables"{n=split(b[$1],x,","); for(i=1;i<=n;i++) if(x[i]!=""&&index("," $2, "," x[i] ",")==0) print "the table " x[i] " was there before and is gone now"}
+         $1 ~ /^ping6/&&b[$1]=="ok"&&$2!="ok"{print $1 " answered before and does not now"}' "$1" "$2"
+}
+
+run_check() { F6_ROOT=$F6_ROOT sh "$CHECK"; }
+verdict_of() { sed -n 's/^VERDICT \([a-z-]*\):.*/\1/p' "$1"; }
+
+do_revert() {  # $1: why (a word for the kept file names)
+    _s=$(stamp)
+    mkdir -p "$F6_ETC" 2>/dev/null
+    if f6_have "$NFT" && $NFT list table ip6 "$F6_TABLE" >/dev/null 2>&1; then
+        $NFT delete table ip6 "$F6_TABLE" && echo "f6-heal: the guard table is deleted"
+    else
+        echo "f6-heal: no guard table was loaded"
+    fi
+    if [ -e "$F6_UNIT_DIR/$F6_UNIT" ]; then
+        $SYSTEMCTL disable "$F6_UNIT" >/dev/null 2>&1
+        mv "$F6_UNIT_DIR/$F6_UNIT" "$F6_ETC/$F6_UNIT.$1-$_s" 2>/dev/null
+        $SYSTEMCTL daemon-reload >/dev/null 2>&1
+        echo "f6-heal: the boot unit is disabled; it is kept as ${F6_ETC#"$F6_ROOT"}/$F6_UNIT.$1-$_s"
+    fi
+    if [ -e "$F6_FILE" ]; then
+        mv "$F6_FILE" "$F6_FILE.$1-$_s" && echo "f6-heal: the table file is kept as ${F6_FILE#"$F6_ROOT"}.$1-$_s"
+    fi
+}
+
+case $act in
+status)
+    run_check; exit $? ;;
+
+prove)
+    need_root "$@"
+    T=$(mktemp "${TMPDIR:-/tmp}/f6-table.XXXXXX") || exit 70
+    f6_table_text "$mode" > "$T"
+    sh "$PROVE" "$T" "$mode"; rc=$?
+    rm -f "$T"; exit $rc ;;
+
+revert)
+    need_root "$@"
+    do_revert removed
+    echo "f6-heal: reverted.  The records under ${F6_VAR#"$F6_ROOT"} are kept."
+    exit 0 ;;
+
+dry)
+    echo "f6-heal $F6_VERSION: dry run.  Nothing is written and no rule is changed."
+    echo
+    echo "== what f6-check says now"
+    C=$(mktemp "${TMPDIR:-/tmp}/f6-check.XXXXXX") || exit 70
+    run_check > "$C"; cat "$C"; v=$(verdict_of "$C"); rm -f "$C"
+    echo
+    echo "== --apply would write ${F6_FILE#"$F6_ROOT"} ($mode):"
+    f6_table_text "$mode" | sed 's/^/    /'
+    echo "== and ${F6_UNIT_DIR#"$F6_ROOT"}/$F6_UNIT:"
+    f6_unit_text | sed 's/^/    /'
+    echo "== then: prove the rule in two throwaway network namespaces; nft -c -f, nft -f;"
+    echo "   check the order and that no other rule changed; enable the unit; read the host"
+    echo "   again and revert with a diagnosis if a reading that was fine is not fine now."
+    case $v in
+        exposed|exposed-on-link) echo "== on this host --apply would go ahead." ;;
+        guarded) echo "== on this host the guard is already in place." ;;
+        *) echo "== on this host --apply would do nothing without --force (verdict: $v)." ;;
+    esac
+    exit 0 ;;
+esac
+
+# ---- apply
+need_root "$@"
+echo "f6-heal $F6_VERSION: --apply ($mode)"
+S=$(stamp)
+C=$(mktemp "${TMPDIR:-/tmp}/f6-check.XXXXXX") || exit 70
+run_check > "$C"; v=$(verdict_of "$C")
+echo "== before: VERDICT $v"
+case $v in
+    exposed|exposed-on-link) ;;
+    guarded)
+        want=$(f6_table_text "$mode" | sum_of /dev/stdin)
+        have=none; [ -e "$F6_FILE" ] && have=$(sum_of "$F6_FILE")
+        en=$($SYSTEMCTL is-enabled "$F6_UNIT" 2>/dev/null)
+        if [ "$want" = "$have" ] && [ "$en" = enabled ] && [ "$force" = no ]; then
+            echo "f6-heal: the guard is already in place and its file is the one this version writes.  Nothing to do."
+            rm -f "$C"; exit 0
+        fi
+        echo "f6-heal: the guard is in place; writing it again (a different mode or version, or it would not come back at boot)." ;;
+    *)
+        if [ "$force" = no ]; then
+            echo "f6-heal: nothing to do here (verdict: $v).  --force applies the guard anyway; it is harmless where it is not needed."
+            rm -f "$C"; exit 0
+        fi
+        echo "f6-heal: verdict $v, going ahead on --force." ;;
+esac
+
+if ! f6_have "$NFT"; then
+    if [ "$instnft" = yes ] && f6_have "$APT_GET"; then
+        echo "== the nft program is missing: installing the nftables package"
+        A=$(mktemp "${TMPDIR:-/tmp}/f6-apt.XXXXXX") || exit 70
+        # how many rules the iptables front ends hold now: the install must not lose them
+        r4=$($IPTABLES_SAVE 2>/dev/null | grep -c '^-A'); r6=$($IP6TABLES_SAVE 2>/dev/null | grep -c '^-A')
+        DEBIAN_FRONTEND=noninteractive $APT_GET install -y --no-install-recommends nftables > "$A" 2>&1
+        if ! f6_have "$NFT"; then
+            # stale package lists are the usual reason; refresh them once and try again
+            DEBIAN_FRONTEND=noninteractive $APT_GET update >> "$A" 2>&1
+            DEBIAN_FRONTEND=noninteractive $APT_GET install -y --no-install-recommends nftables >> "$A" 2>&1
+        fi
+        if ! f6_have "$NFT"; then
+            echo "f6-heal: the nftables package did not install; no rule was changed.  apt said:" >&2
+            tail -5 "$A" | sed 's/^/   /' >&2
+            rm -f "$C" "$A"; exit 66
+        fi
+        rm -f "$A"
+        # The package ships nftables.service, whose stock file starts with "flush ruleset".
+        # Debian and Ubuntu ship it disabled; make sure, or it would flush other tools' rules at boot.
+        if [ "$($SYSTEMCTL is-enabled nftables.service 2>/dev/null)" = enabled ]; then
+            $SYSTEMCTL disable nftables.service >/dev/null 2>&1
+            echo "   installed.  Its own nftables.service came ENABLED and is now disabled: its stock file flushes every rule at boot."
+        else
+            echo "   installed.  Its own nftables.service is left as it came (disabled): its stock file flushes every rule."
+        fi
+        a4=$($IPTABLES_SAVE 2>/dev/null | grep -c '^-A'); a6=$($IP6TABLES_SAVE 2>/dev/null | grep -c '^-A')
+        if { [ "$r4" -gt 0 ] && [ "$a4" = 0 ]; } || { [ "$r6" -gt 0 ] && [ "$a6" = 0 ]; }; then
+            echo "f6-heal: FAILED: the firewall held rules before the install ($r4 IPv4, $r6 IPv6) and holds none now ($a4, $a6)." >&2
+            echo "         Something flushed them.  Load them again now (ufw reload, or the host's own way); the guard was not loaded." >&2
+            rm -f "$C"; exit 1
+        fi
+    else
+        echo "f6-heal: the nft program is not installed, and the guard can only be loaded with it" >&2
+        echo "         (the iptables front end cannot place a rule ahead of reassembly)." >&2
+        echo "         Install the nftables package, or run: f6-heal --apply --install-nft" >&2
+        rm -f "$C"; exit 66
+    fi
+fi
+
+R=$F6_VAR/$S
+mkdir -p "$R" "$F6_ETC" || { echo "f6-heal: cannot make $R" >&2; exit 70; }
+mv "$C" "$R/check-before"
+NEW=$R/frag6.nft
+f6_table_text "$mode" > "$NEW"
+
+if [ "$prove" = yes ]; then
+    echo "== proof: real packets against this table, in two throwaway network namespaces"
+    sh "$PROVE" "$NEW" "$mode" > "$R/prove" 2>&1; prc=$?
+    sed 's/^/   /' "$R/prove"
+    case $prc in
+        0) ;;
+        66) echo "   (the proof could not run here; going on without it)" ;;
+        *) echo "f6-heal: the proof FAILED on this kernel: the rule does not do what it must.  Nothing was changed." >&2
+           echo "failed proof" > "$R/result"; exit 1 ;;
+    esac
+else
+    echo "== proof: skipped (--no-prove)"
+fi
+
+if ! $NFT -c -f "$NEW" > "$R/nft-check" 2>&1; then
+    echo "f6-heal: nft does not accept the table file; nothing was changed:" >&2
+    sed 's/^/   /' "$R/nft-check" >&2
+    echo "refused by nft" > "$R/result"; exit 1
+fi
+
+readings "$R/before"
+echo "== loading the guard"
+[ -e "$F6_FILE" ] && cp "$F6_FILE" "$R/frag6.nft.previous"
+cp "$NEW" "$F6_FILE"
+fail=''
+if ! $NFT -f "$F6_FILE" > "$R/nft-load" 2>&1; then
+    fail="nft would not load the table: $(head -1 "$R/nft-load")"
+fi
+if [ -z "$fail" ]; then
+    TAB=$(printf '\t')
+    gs=$(f6_guard); gstate=${gs%%"$TAB"*}
+    [ "$gstate" = ok ] || fail="after loading, ${gs##*"$TAB"}"
+fi
+if [ -z "$fail" ]; then
+    readings "$R/after"
+    w=$(worse "$R/before" "$R/after")
+    [ -n "$w" ] && fail=$w
+fi
+if [ -z "$fail" ]; then
+    f6_unit_text > "$F6_UNIT_DIR/$F6_UNIT"
+    $SYSTEMCTL daemon-reload >/dev/null 2>&1
+    if ! $SYSTEMCTL enable "$F6_UNIT" >/dev/null 2>&1; then
+        fail="the boot unit could not be enabled"
+    else
+        $SYSTEMCTL start "$F6_UNIT" >/dev/null 2>&1 || fail="the boot unit could not be started (it loads the same file)"
+    fi
+fi
+if [ -z "$fail" ]; then
+    run_check > "$R/check-after"; va=$(verdict_of "$R/check-after")
+    [ "$va" = guarded ] || fail="f6-check does not call the host guarded afterwards (verdict: ${va:-none})"
+fi
+
+if [ -n "$fail" ]; then
+    echo "f6-heal: FAILED: $fail" >&2
+    printf 'failed: %s\n' "$fail" > "$R/result"
+    if [ -e "$R/frag6.nft.previous" ]; then
+        echo "== putting the earlier guard back"
+        cp "$R/frag6.nft.previous" "$F6_FILE"
+        $NFT -f "$F6_FILE" && echo "f6-heal: the earlier guard is loaded again."
+    else
+        echo "== taking the guard away again"
+        do_revert failed
+    fi
+    echo "f6-heal: reverted.  What was read is kept in ${R#"$F6_ROOT"}."
+    exit 1
+fi
+echo "passed" > "$R/result"
+sed 's/^/   /' "$R/check-after"
+echo "f6-heal: done.  The guard is loaded and comes back at boot.  Record: ${R#"$F6_ROOT"}"
+echo "         f6-check reads it again at any time; f6-heal --revert takes it away."
+exit 0
+
+# Mentat (for Corwin, claude-mythos-5-2)

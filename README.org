@@ -1,0 +1,74 @@
+#+TITLE: frag6-healer
+# Copyright 2026 INPUTLOOP: Corwin Brust <corwin@bru.st>, Bryant Frankford and Contributors.
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+Says whether a Linux host is exposed to CVE-2026-139281, and where it is,
+puts one small firewall table in front of the fault in a single step, with
+a way back.
+
+The fault is in the kernel code that puts fragmented IPv6 packets back
+together for a firewall that tracks connections.  A crafted fragment makes
+the firewall track one port while the packet is delivered to another, so
+it gets past rules that should have stopped it.  It needs no login and
+leaves no log line.  The cure is a fixed kernel.  Until a host has one,
+the guard here drops the only packets that can reach the fault, before the
+kernel reassembles them.  [[file:RECIPE.org][RECIPE.org]] has the fault and the guard in full,
+what the guard costs, and what it does not cover.
+
+* The tools
+
+- =sudo sh bin/f6-check= :: read-only.  One line per check,
+  =PASS|WARN|FAIL|NOT-CHECKED  name  sentence=, then a verdict: =fixed=,
+  =not-exposed=, =guarded=, =exposed-on-link= or =exposed=.  Exit 0 for the
+  first three, 3 for exposed on the link only, 1 for exposed.
+- =sudo sh bin/f6-heal= :: dry run: the files it would write and what it
+  would do.
+- =sudo sh bin/f6-heal --apply= :: the single step.  It proves the rule on
+  the host's own kernel with real packets in two throwaway network
+  namespaces, loads the table, checks it, compares the host before and
+  after, makes it come back at boot, and takes it all away again with a
+  diagnosis if anything that was fine is not fine afterwards.
+- =sudo sh bin/f6-heal --revert=, =--status=, =--prove= :: the way back,
+  where things stand, and the proof alone.
+
+It needs =nft= (nftables) and a POSIX shell; the proof also needs =python3=
+and =ip=, and is skipped, and said to be skipped, without them.
+
+* Where it has been run
+
+Nowhere on a real host yet, as this copy is written.  The proof has run on
+one kernel (Ubuntu 6.8.0-149, in a user namespace).  Do the dry run before
+you trust it with yours.
+
+* Tests
+
+#+begin_src sh
+sh t/run.sh               # 149 cases, against stub commands and a made-up host
+sh t/run.sh --prove-red   # 21 planted faults in copies of the tools; each must be caught
+sh t/live.sh              # real packets on this kernel (root, or a user namespace)
+sh t/live.sh --prove-red  # five faulty guards; each must come out NOT PROVED
+#+end_src
+
+=t/crosscheck.pl= is a second reader in another language (Perl, no
+modules).  It holds its own copy of the list of fixed kernels and its own
+idea of what the table file and the boot unit must mean, and =t/run.sh=
+asks it each time.
+
+* Layout
+
+| =bin/=    | =f6-check=, =f6-heal= (POSIX sh)                                          |
+| =lib/=    | shared shell parts; =f6-prove= and =f6-packets.py=, the proof              |
+| =t/=      | =run.sh=, =live.sh=, =crosscheck.pl=, =stubs/=                             |
+| =COPYING= | the licence text                                                          |
+
+Every outside command is a variable (=NFT IP SS SYSTEMCTL UNAME ZCAT PING
+ID IP6TABLES_SAVE SHA256SUM PYTHON3 APT_GET DATE=) and every path sits
+under =F6_ROOT=, which is empty on a real host.
+
+* Licence
+
+GPL-3.0-or-later; the text is in [[file:COPYING][COPYING]].  It comes with no warranty.
+It changes a firewall: the dry run, the proof, the comparison before and
+after, and =--revert= are there because it can be wrong.
+
+Mentat (for Corwin, claude-mythos-5-2)

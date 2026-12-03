@@ -1,0 +1,149 @@
+#+TITLE: frag6-healer: the recipe
+# Copyright 2026 INPUTLOOP: Corwin Brust <corwin@bru.st>, Bryant Frankford and Contributors.
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+How the guard is put on a host, what =--apply= does in order, how to take
+it away, and when to retire it.  Read the whole of it once; the steps are
+short.
+
+* The fault, in a paragraph
+
+When a Linux firewall tracks connections, the kernel first puts fragmented
+packets back together so that it can see the ports.  For IPv6 that code
+(=find_prev_fhdr()= in =net/ipv6/netfilter/nf_conntrack_reasm.c=) remembers
+where the header before the Fragment header sits, and since 2006 it kept
+that position in one byte.  A fragment with more than about 216 bytes of
+extension headers in front of its Fragment header puts the position past
+255; it wraps, and reassembly then writes into the wrong byte of the
+packet.  The firewall goes on to track one port while the packet is
+delivered to another.  That is CVE-2026-139281.  The fix is one line
+(=u8= becomes =int=) and is in kernels 5.10.275, 5.15.226, 6.1.193, 6.6.163,
+6.12.119, 6.18.65, 7.3.6 and everything from 7.4.
+
+A host is exposed only when all of these hold: the kernel lacks the fix;
+IPv6 is on; and something on the host tracks IPv6 connections (a stateful
+ip6tables, nftables or ufw rule, NAT, the Proxmox firewall), which is what
+switches that reassembly on.  A host with IPv6 on and no IPv6 firewall at
+all is not exposed to this fault: there is nothing to get past.
+
+* The guard
+
+One table, one chain, one rule:
+
+#+begin_src
+table ip6 frag6_healer {
+	chain before_reassembly {
+		type filter hook prerouting priority -450; policy accept;
+		ip6 nexthdr != 44 exthdr frag exists counter drop
+	}
+}
+#+end_src
+
+In words: on the way in, before the kernel reassembles (it does that at
+priority -400), drop any IPv6 packet that has a Fragment header which is
+not its first extension header.  The position can only pass 255 when at
+least one other header stands in front of the Fragment header, so no
+packet that survives this rule can reach the fault.
+
+What it costs.  Ordinary fragmented traffic (a large DNS answer, a large
+ping) has the Fragment header first and is not touched.  Packets that do
+carry another header in front of the Fragment header are, in practice,
+source-routed ones: Segment Routing (SRv6), Mobile IPv6, RPL.  If a host
+relies on those, do not use the guard there; patch the kernel instead.
+
+=--all-fragments= writes the blunt form (=exthdr frag exists counter drop=):
+every IPv6 fragment is dropped.  It is there for someone who prefers it; the
+narrow form already closes the fault.
+
+* Steps on a host
+
+1. Put the tree on the host and read: =sudo sh bin/f6-check=.  It changes
+   nothing.  The last line is the verdict: =fixed=, =not-exposed=,
+   =guarded=, =exposed-on-link= or =exposed=.
+2. =sudo sh bin/f6-heal= is the dry run: the two files it would write and
+   what it would do.
+3. =sudo sh bin/f6-heal --apply= is the single step.  In order:
+   - reads the host with f6-check; where the verdict is =fixed= or
+     =not-exposed= it stops there (unless =--force=);
+   - *proves the rule on this kernel*: two throwaway network namespaces, a
+     virtual cable, the table loaded in the receiving one, real packets.
+     Ordinary packets and ordinary fragments must arrive; fragments with 8,
+     256 and 520 bytes of other headers in front must be dropped and
+     counted; and, with connection tracking switched on in the receiver,
+     the drop must still happen, which proves the guard runs before
+     reassembly.  If the proof fails, nothing on the host is changed;
+   - asks nft to check the file, then loads it.  The file replaces only
+     its own table; it never flushes;
+   - looks at what the kernel now holds: the chain on prerouting at -450,
+     the rule as written;
+   - reads the host again and compares with the reading taken before: no
+     other table may have gone away, and an IPv6 ping to the gateway, small
+     and large (the large one comes back as ordinary fragments), must
+     still answer if it answered before;
+   - installs and enables =frag6-healer.service=, which loads the same file
+     at every boot before the network comes up;
+   - runs f6-check, which must now say =guarded=.
+   If any of that fails, the guard and the unit are taken away again and
+   the reason is printed and kept.
+4. Later, at any time: =sudo sh bin/f6-check=.  It is the gauge: it says
+   whether the guard is still loaded, still ahead of reassembly, still
+   enabled for boot, and how many fragments it has dropped.  A count above
+   zero means someone sent the dangerous shape.
+
+Records are kept under =/var/lib/frag6-healer/STAMP/=: f6-check before and
+after, the readings, the proof, the file loaded, and one line saying
+=passed= or why it failed.
+
+* Taking it away, and when
+
+=sudo sh bin/f6-heal --revert= deletes the table, disables the unit and
+keeps both files under other names in =/etc/frag6-healer/=.  Records stay.
+
+Retire the guard when the host runs a fixed kernel: f6-check then says
+=fixed= and suggests the revert.  For Debian it reads the upstream version
+from the kernel's own banner; for any kernel it looks for the fix's subject
+line in the running kernel's changelog.  For a vendor kernel whose number
+does not say (Ubuntu, Proxmox) and whose changelog is not on the host,
+f6-check says it cannot tell and treats the kernel as not fixed; someone
+who knows better can say so: =F6_KERNEL_FIXED=yes sh bin/f6-check=.
+
+* What the guard does not cover
+
+- Open vSwitch and the tc =act_ct= action reassemble fragments with the
+  same faulty code without passing netfilter's prerouting hooks.  f6-check
+  warns when either module is loaded.
+- A bridge-family nftables rule that tracks connections has its own
+  reassembly, ahead of this table.  f6-check warns when it finds one.
+- Each network namespace has its own rules and its own reassembly.  A
+  container that runs its own IPv6 firewall is not read by f6-check on the
+  host and not protected by the host's table, except for traffic that
+  crosses the host's own hooks on the way to it.
+- Packets a local user with raw-socket rights sends from the host itself.
+- Whether a Linux box that only forwards (a router) can be fooled the same
+  way is not said by the sources read for this tool; the guard sits on
+  prerouting, so it does stand in front of forwarded traffic too.
+
+* Two things to know before you install it
+
+- Where the nft program is missing (a host that drives nftables only
+  through ufw or iptables), the guard cannot be loaded: the iptables front
+  end has no place ahead of reassembly.  =--install-nft= installs the
+  =nftables= package first.  That package brings =nftables.service=, whose
+  stock =/etc/nftables.conf= begins with =flush ruleset=.  It comes
+  disabled.  Leave it disabled on a host whose firewall is ufw or
+  iptables: enabled, it would flush their rules at boot.
+- Anything that runs =nft flush ruleset= takes the guard away with
+  everything else.  The unit loads it again at boot, not before.  That is
+  what f6-check's =persist= line is for: a unit that is enabled with no
+  table loaded is reported as a FAIL.
+
+* Sources
+
+- CVE record: https://www.cve.org/CVERecord?id=CVE-2026-139281
+- The fix: https://git.kernel.org/linus/48d522b65fb0ce2bd54f8f5838d77b48afcf1f3e
+- Fixed releases per branch: https://osv.dev/vulnerability/CVE-2026-139281
+- Debian: https://security-tracker.debian.org/tracker/CVE-2026-139281
+- Ubuntu: https://ubuntu.com/security/CVE-2026-139281
+- Red Hat: https://access.redhat.com/security/cve/CVE-2026-139281
+
+Mentat (for Corwin, claude-mythos-5-2)
