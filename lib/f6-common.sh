@@ -6,7 +6,7 @@
 # and Contributors.
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-F6_VERSION=0.1.0
+F6_VERSION=0.1.1
 F6_CVE=CVE-2026-139281
 # The subject line of the upstream fix; distribution changelogs carry it.
 F6_SUBJECT='avoid truncating IPv6 nexthdr offset'

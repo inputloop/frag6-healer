@@ -61,6 +61,8 @@ if [ "$mode" = red ]; then
     plant "revert leaves the boot unit enabled"             bin/f6-heal 's/\$SYSTEMCTL disable "\$F6_UNIT"/: disable "$F6_UNIT"/'
     plant "a package service that came enabled is left enabled"  bin/f6-heal 's/\$SYSTEMCTL disable nftables.service/: disable nftables.service/'
     plant "an install that lost the rules is not noticed"   bin/f6-heal '/^        if { \[ "\$r4" -gt 0 \]/s/= 0 \]/= x ]/g'
+    plant "a --force run on a host that is not exposed is undone"  bin/f6-heal 's/^        exposed|exposed-on-link|guarded)$/        *)/'
+    plant "revert leaves the unit active in systemd"        bin/f6-heal 's/\$SYSTEMCTL stop "\$F6_UNIT"/: stop "$F6_UNIT"/'
     plant "apply runs without root"                         bin/f6-heal 's/^    \[ "\$(\$ID -u)" = 0 \] \&\& return 0$/    return 0/'
     echo "$n planted faults, $missed not caught"
     [ $missed = 0 ]; exit $?
@@ -277,6 +279,13 @@ has "apply where not exposed: says nothing to do" 'nothing to do here' "$SIM/out
 hasnt "apply where not exposed: loads nothing" '^nft -f' "$SIM/calls"
 heal --apply --force
 has "apply --force where not exposed: loads the guard" 'going ahead on --force' "$SIM/out"
+is "apply --force where not exposed: exits 0" 0 "$rc" "$SIM/out"
+is "apply --force where not exposed: the record says passed" passed "$(cat "$SIM/root/$REC/result" 2>/dev/null)"
+[ -e "$SIM/guard" ] && ok "apply --force where not exposed: the guard stays loaded" || no "apply --force where not exposed: the guard stays loaded"
+is "apply --force where not exposed: the boot unit is enabled" enabled "$(cat "$SIM/unit-state" 2>/dev/null)"
+check
+is "apply --force where not exposed: the verdict stays not-exposed" not-exposed "$(verdict)" "$SIM/out"
+has "apply --force where not exposed: f6-check sees the guard" '^PASS +guard +the guard is loaded' "$SIM/out"
 
 host a6; echo '#1 SMP PREEMPT_DYNAMIC Debian 6.12.119-1 (2026-12-05)' > "$SIM/uname-v"; heal --apply
 has "apply on a fixed kernel: nothing to do" 'nothing to do here \(verdict: fixed\)' "$SIM/out"
@@ -326,6 +335,8 @@ has "apply where the table is not there after loading: says FAILED and reverted"
 has "apply where the table is not there after loading: it was the look at the guard that said so" 'FAILED: after loading, the guard table ip6 frag6_healer is not loaded' "$SIM/out"
 [ ! -e "$SIM/root/etc/frag6-healer/frag6.nft" ] && ok "a failed apply leaves no table file in place" || no "a failed apply leaves no table file in place"
 [ ! -e "$SIM/root/etc/systemd/system/frag6-healer.service" ] && ok "a failed apply leaves no boot unit" || no "a failed apply leaves no boot unit"
+host a13b; touch "$SIM/enable-fails"; heal --apply
+[ "$(cat "$SIM/unit-active" 2>/dev/null)" != active ] && ok "a failed apply leaves no unit active" || no "a failed apply leaves no unit active"
 
 host a14; touch "$SIM/guard-breaks-fragments"; heal --apply
 is "apply where ordinary fragments stop passing: exits 1" 1 "$rc" "$SIM/out"
@@ -355,6 +366,7 @@ host r1; heal --apply; heal --revert
 is "revert: exits 0" 0 "$rc" "$SIM/out"
 [ ! -e "$SIM/guard" ] && ok "revert: the guard table is gone" || no "revert: the guard table is gone"
 is "revert: the boot unit is disabled" disabled "$(cat "$SIM/unit-state")"
+is "revert: the boot unit is not left active" inactive "$(cat "$SIM/unit-active")"
 [ ! -e "$SIM/root/etc/systemd/system/frag6-healer.service" ] && ok "revert: the unit file is out of systemd's folder" || no "revert: the unit file is out of systemd's folder"
 ls "$SIM/root/etc/frag6-healer/" | grep -q 'frag6.nft.removed-' && ok "revert: the table file is kept under another name" || no "revert: the table file is kept under another name"
 [ -s "$SIM/root/$REC/result" ] && ok "revert: the records are kept" || no "revert: the records are kept"
@@ -380,6 +392,14 @@ is "check: and the host is exposed" exposed "$(verdict)" "$SIM/out"
 host r5; heal --apply; touch "$SIM/hooks-guard-behind"; check
 has "check: a guard the kernel lists behind reassembly is a FAIL" '^FAIL +order .*after reassembly' "$SIM/out"
 is "check: and the host is exposed" exposed "$(verdict)" "$SIM/out"
+
+# the promises in RECIPE.org, read by a third reader (Python)
+if command -v python3 >/dev/null 2>&1; then
+    PYTHONDONTWRITEBYTECODE=1 F6_TOOLS=$TOOLS python3 "$here/spec.py" > "$W/spec.out" 2>&1
+    is "third reader: every promise in RECIPE.org holds" 0 "$?" "$W/spec.out"
+else
+    no "python3 is not here: the third reader did not run"
+fi
 
 host s1; heal --status
 has "--status runs f6-check" '^VERDICT exposed' "$SIM/out"

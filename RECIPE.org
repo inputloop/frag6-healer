@@ -107,6 +107,35 @@ does not say (Ubuntu, Proxmox) and whose changelog is not on the host,
 f6-check says it cannot tell and treats the kernel as not fixed; someone
 who knows better can say so: =F6_KERNEL_FIXED=yes sh bin/f6-check=.
 
+* What the tools promise
+
+Each line is checked by =t/spec.py= (Python), apart from the first suite.
+
+- P1 :: f6-check and the dry run change no file, load and delete no rule,
+  and touch no unit.
+- P2 :: =--apply= loads exactly one file, the one it installed at
+  =/etc/frag6-healer/frag6.nft=, and only after nft has checked it.
+- P3 :: That file holds one ip6 table with one chain, on prerouting at a
+  priority below -400 with policy accept, and one rule, which drops.  It
+  flushes nothing.
+- P4 :: After =--apply= passes on an exposed host, f6-check says =guarded=,
+  the unit is enabled and active, and the record says =passed=.
+- P5 :: With =--force= on a host that is not exposed, =--apply= passes too:
+  the guard is loaded and stays loaded, the unit is enabled, and the
+  verdict is what it was.
+- P6 :: Without =--force=, on a host that is not exposed or whose kernel is
+  fixed, =--apply= writes nothing and loads nothing.
+- P7 :: When anything fails after the proof, no guard is left loaded, no
+  unit is left enabled or active, and the record says why.  When the proof
+  itself fails, nothing is loaded at all.
+- P8 :: After =--revert= there is no guard table, the unit is neither
+  enabled nor active and its file is out of systemd's folder, both files
+  are kept under other names, the records are kept, and the host reads as
+  it did before.
+- P9 :: A second =--apply= loads nothing and writes nothing.
+- P10 :: Not run as root, =--apply= and =--revert= refuse and change nothing.
+- P11 :: Nothing the tools print contains an address.
+
 * What the guard does not cover
 
 - Open vSwitch and the tc =act_ct= action reassemble fragments with the

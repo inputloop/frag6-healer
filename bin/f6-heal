@@ -95,16 +95,28 @@ verdict_of() { sed -n 's/^VERDICT \([a-z-]*\):.*/\1/p' "$1"; }
 do_revert() {  # $1: why (a word for the kept file names)
     _s=$(stamp)
     mkdir -p "$F6_ETC" 2>/dev/null
-    if f6_have "$NFT" && $NFT list table ip6 "$F6_TABLE" >/dev/null 2>&1; then
-        $NFT delete table ip6 "$F6_TABLE" && echo "f6-heal: the guard table is deleted"
-    else
-        echo "f6-heal: no guard table was loaded"
-    fi
+    _was=no
+    f6_have "$NFT" && $NFT list table ip6 "$F6_TABLE" >/dev/null 2>&1 && _was=yes
     if [ -e "$F6_UNIT_DIR/$F6_UNIT" ]; then
+        # stop it first, so systemd does not go on listing a unit whose file is gone as active
+        $SYSTEMCTL stop "$F6_UNIT" >/dev/null 2>&1
         $SYSTEMCTL disable "$F6_UNIT" >/dev/null 2>&1
         mv "$F6_UNIT_DIR/$F6_UNIT" "$F6_ETC/$F6_UNIT.$1-$_s" 2>/dev/null
         $SYSTEMCTL daemon-reload >/dev/null 2>&1
-        echo "f6-heal: the boot unit is disabled; it is kept as ${F6_ETC#"$F6_ROOT"}/$F6_UNIT.$1-$_s"
+        $SYSTEMCTL reset-failed "$F6_UNIT" >/dev/null 2>&1
+        echo "f6-heal: the boot unit is stopped and disabled; it is kept as ${F6_ETC#"$F6_ROOT"}/$F6_UNIT.$1-$_s"
+    fi
+    if f6_have "$NFT" && $NFT list table ip6 "$F6_TABLE" >/dev/null 2>&1; then
+        $NFT delete table ip6 "$F6_TABLE"
+    fi
+    if [ "$_was" = yes ]; then
+        if f6_have "$NFT" && $NFT list table ip6 "$F6_TABLE" >/dev/null 2>&1; then
+            echo "f6-heal: the guard table could NOT be deleted; it is still loaded" >&2
+        else
+            echo "f6-heal: the guard table is deleted"
+        fi
+    else
+        echo "f6-heal: no guard table was loaded"
     fi
     if [ -e "$F6_FILE" ]; then
         mv "$F6_FILE" "$F6_FILE.$1-$_s" && echo "f6-heal: the table file is kept as ${F6_FILE#"$F6_ROOT"}.$1-$_s"
@@ -271,7 +283,15 @@ if [ -z "$fail" ]; then
 fi
 if [ -z "$fail" ]; then
     run_check > "$R/check-after"; va=$(verdict_of "$R/check-after")
-    [ "$va" = guarded ] || fail="f6-check does not call the host guarded afterwards (verdict: ${va:-none})"
+    # An exposed host must now read guarded.  A host that was not exposed (this
+    # was a --force run) keeps its verdict; there the guard's own line must pass.
+    case $v in
+        exposed|exposed-on-link|guarded)
+            [ "$va" = guarded ] || fail="f6-check does not call the host guarded afterwards (verdict: ${va:-none})" ;;
+        *)
+            [ "$va" = "$v" ] || fail="the verdict was $v before and is ${va:-none} afterwards"
+            grep -Eq '^PASS +guard +the guard is loaded' "$R/check-after" || fail="f6-check does not find the guard loaded afterwards" ;;
+    esac
 fi
 
 if [ -n "$fail" ]; then

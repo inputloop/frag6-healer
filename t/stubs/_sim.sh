@@ -81,7 +81,11 @@ systemctl)
                     s=$(get $f); echo "${s:-not-found}"; [ "$s" = enabled ] ;;
         enable) [ -e "$SIM/enable-fails" ] && exit 1; echo enabled > "$SIM/unit-state" ;;
         disable) f=unit-state; [ "$2" = nftables.service ] && f=nftables-state; echo disabled > "$SIM/$f" ;;
-        start|daemon-reload) exit 0 ;;
+        is-active) s=$(get unit-active); echo "${s:-inactive}"; [ "$s" = active ] ;;
+        start) echo active > "$SIM/unit-active" ;;
+        stop) echo inactive > "$SIM/unit-active"      # ExecStop deletes the table
+              [ -e "$SIM/guard" ] && mv "$SIM/guard" "$SIM/guard.stopped.$$"; exit 0 ;;
+        daemon-reload|reset-failed) exit 0 ;;
     esac ;;
 apt-get)
     [ -e "$SIM/apt-works" ] && cp "$SIM/bin/nft.kept" "$SIM/bin/nft" && chmod +x "$SIM/bin/nft"

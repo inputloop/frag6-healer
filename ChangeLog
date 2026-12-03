@@ -1,5 +1,31 @@
 2026-12-03  Corwin Brust  <corwin@bru.st>
 
+	Version 0.1.1.  Found by the first real run of 0.1.0, on a host
+	that is not exposed (--apply --force, then --revert): the proof
+	passed on its kernel, then f6-heal undid its own work because the
+	host did not read "guarded" afterwards (it cannot: it was never
+	exposed), and after the revert systemd still listed the unit as
+	active.  The first suite had let both through.
+	Written by Mentat (for Corwin, claude-mythos-5-2).
+
+	* bin/f6-heal: After a --force run on a host that was not exposed,
+	the verdict must be what it was and f6-check must find the guard
+	loaded; "guarded" is asked only of a host that was exposed.
+	(do_revert): Stop the unit before disabling it, and reset it, so
+	systemd does not go on listing a unit whose file is gone.
+	* RECIPE.org (What the tools promise): New section, eleven
+	numbered promises.
+	* t/spec.py: New file.  A third reader, in Python, that checks
+	each promise on its own made-up hosts.  Alone, it catches both
+	faults named above.
+	* t/run.sh: 158 cases (9 new, one of them the third reader's
+	verdict); 23 planted faults (2 new).
+	* t/stubs/_sim.sh: The unit can be active or not; stopping it
+	deletes the table, as its ExecStop does.
+	* lib/f6-common.sh (F6_VERSION): 0.1.1.
+
+2026-12-03  Corwin Brust  <corwin@bru.st>
+
 	Version 0.1.0.  A guard for CVE-2026-139281 (netfilter IPv6
 	fragment reassembly keeps an offset in one byte), asked for on
 	2026-12-03: read the hosts, mitigate where a mitigation is to be

@@ -36,29 +36,44 @@ and =ip=, and is skipped, and said to be skipped, without them.
 
 * Where it has been run
 
-Nowhere on a real host yet, as this copy is written.  The proof has run on
-one kernel (Ubuntu 6.8.0-149, in a user namespace).  Do the dry run before
-you trust it with yours.
+On 2026-12-03, on four hosts:
+
+- 0.1.0, first whole run (=--apply --force=, then =--revert=) on an Ubuntu
+  26.04 host that is not exposed.  The proof passed; the tool then failed
+  in two ways of its own, which 0.1.1 fixes (see the ChangeLog).
+- 0.1.1, the same course on the same host: passed, and the host ended as
+  it began.
+- 0.1.1, =--apply= on three hosts that were exposed from the internet: two
+  Ubuntu 24.04 hosts (kernel 6.8.0-151) and one Debian 13 host (6.12.118,
+  where the =nftables= package had to be installed first).  Each passed and
+  reads =guarded=.
+
+The proof has passed on five kernels: Ubuntu 6.8.0-149 (in a user
+namespace), 6.8.0-151 (twice) and 7.0.0-44, and Debian 6.12.118.  That is
+one day on four hosts, not a track record: do the dry run before you trust
+it with yours.
 
 * Tests
 
 #+begin_src sh
-sh t/run.sh               # 149 cases, against stub commands and a made-up host
-sh t/run.sh --prove-red   # 21 planted faults in copies of the tools; each must be caught
+sh t/run.sh               # 158 cases, against stub commands and a made-up host
+sh t/run.sh --prove-red   # 23 planted faults in copies of the tools; each must be caught
+python3 t/spec.py         # the eleven promises in RECIPE.org, read by a third reader
 sh t/live.sh              # real packets on this kernel (root, or a user namespace)
 sh t/live.sh --prove-red  # five faulty guards; each must come out NOT PROVED
 #+end_src
 
 =t/crosscheck.pl= is a second reader in another language (Perl, no
 modules).  It holds its own copy of the list of fixed kernels and its own
-idea of what the table file and the boot unit must mean, and =t/run.sh=
-asks it each time.
+idea of what the table file and the boot unit must mean.  =t/spec.py= is
+a third, in Python: it checks the numbered promises in RECIPE.org on hosts
+it makes up itself.  =t/run.sh= asks both each time.
 
 * Layout
 
 | =bin/=    | =f6-check=, =f6-heal= (POSIX sh)                                          |
 | =lib/=    | shared shell parts; =f6-prove= and =f6-packets.py=, the proof              |
-| =t/=      | =run.sh=, =live.sh=, =crosscheck.pl=, =stubs/=                             |
+| =t/=      | =run.sh=, =live.sh=, =crosscheck.pl=, =spec.py=, =stubs/=                  |
 | =COPYING= | the licence text                                                          |
 
 Every outside command is a variable (=NFT IP SS SYSTEMCTL UNAME ZCAT PING
