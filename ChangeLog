@@ -1,3 +1,8 @@
+2026-12-04  Corwin Brust  <corwin@bru.st>
+
+	* ChangeLog: Add the copyright notice every other file here
+	already carries.
+
 2026-12-03  Corwin Brust  <corwin@bru.st>
 
 	Version 0.1.1.  Found by the first real run of 0.1.0, on a host
@@ -61,3 +66,7 @@
 	of the fixed-release table, and what the table file and the unit
 	must mean.
 	* README.org, RECIPE.org, COPYING: New files.
+
+Copyright 2026 INPUTLOOP: Corwin Brust <corwin@bru.st>, Bryant Frankford
+and Contributors.
+SPDX-License-Identifier: GPL-3.0-or-later
